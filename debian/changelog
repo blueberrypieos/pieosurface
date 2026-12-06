@@ -1,0 +1,5 @@
+pieosurface (1) blueberry-pie-os; urgency=medium
+
+  * Package the IOSurface kernel extension.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 06 Dec 2026 01:50:44 +0000

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+includedir=/usr/include
+
+Name: pieosurface
+Description: IOSurface kernel and user-client interfaces
+Version: 1
+Cflags: -I${includedir}
