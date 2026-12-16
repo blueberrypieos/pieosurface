@@ -131,16 +131,13 @@ IOSurfaceRootUserClient::dropAll()
 		}
 	}
 	fNotifyCount = 0;
-	for (uint32_t b = 0; b < kIOSurfaceClientBuckets; b++) {
-		while (fTimelines[b] != NULL) {
-			IOSurfaceClientTimelineRef *r = fTimelines[b];
-			fTimelines[b] = r->next;
-			freeSlot(r);
-			r->timeline->release();
-			IOFreeType(r, IOSurfaceClientTimelineRef);
-		}
+	uint32_t timelineBucket = 0;
+	while (IOSurfaceClientTimelineRef *r = fTimelines.first(timelineBucket)) {
+		fTimelines.remove(r);
+		freeSlot(r);
+		r->timeline->release();
+		IOFreeType(r, IOSurfaceClientTimelineRef);
 	}
-	fTimelineRefCount = 0;
 
 	IOBufferMemoryDescriptor *values = fValues;
 	IOMemoryMap *valuesMap = fValuesMap;
@@ -155,14 +152,11 @@ IOSurfaceRootUserClient::dropAll()
 		values->release();
 	}
 
+	uint32_t surfaceBucket = 0;
 	for (;;) {
-		IOSurface *s = NULL;
 		IOLockLock(fRoot->fLock);
-		for (uint32_t b = 0; b < kIOSurfaceClientBuckets && s == NULL; b++) {
-			if (fSurfaces[b] != NULL) {
-				s = dropSurface(fSurfaces[b]);
-			}
-		}
+		IOSurfaceClientRef *r = fSurfaces.first(surfaceBucket);
+		IOSurface *s = r != NULL ? dropSurface(r) : NULL;
 		IOLockUnlock(fRoot->fLock);
 		if (s == NULL) {
 			break;
@@ -219,12 +213,7 @@ IOSurfaceRootUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 IOSurfaceClientRef *
 IOSurfaceRootUserClient::findSurface(uint32_t id) const
 {
-	for (IOSurfaceClientRef *r = fSurfaces[id % kIOSurfaceClientBuckets]; r != NULL; r = r->next) {
-		if (r->id == id) {
-			return r;
-		}
-	}
-	return NULL;
+	return fSurfaces.find(id);
 }
 
 IOReturn
@@ -240,7 +229,7 @@ IOSurfaceRootUserClient::holdSurface(IOSurface *surface, bool charged)
 		surface->release();
 		return kIOReturnSuccess;
 	}
-	if (fSurfaceRefCount >= fRoot->fLimitClientSurfaces) {
+	if (fSurfaces.count >= fRoot->fLimitClientSurfaces) {
 		return kIOReturnNoResources;
 	}
 	ref = IOMallocType(IOSurfaceClientRef);
@@ -251,23 +240,17 @@ IOSurfaceRootUserClient::holdSurface(IOSurface *surface, bool charged)
 	ref->id = id;
 	ref->refs = 1;
 	ref->charged = charged;
-	IOSurfaceClientRef **bucket = &fSurfaces[id % kIOSurfaceClientBuckets];
-	ref->next = *bucket;
-	*bucket = ref;
-	fSurfaceRefCount++;
+	if (!fSurfaces.insert(ref)) {
+		IOFreeType(ref, IOSurfaceClientRef);
+		return kIOReturnNoMemory;
+	}
 	return kIOReturnSuccess;
 }
 
 IOSurface *
 IOSurfaceRootUserClient::dropSurface(IOSurfaceClientRef *ref)
 {
-	for (IOSurfaceClientRef **p = &fSurfaces[ref->id % kIOSurfaceClientBuckets]; *p != NULL; p = &(*p)->next) {
-		if (*p == ref) {
-			*p = ref->next;
-			break;
-		}
-	}
-	fSurfaceRefCount--;
+	fSurfaces.remove(ref);
 	IOSurface *s = ref->surface;
 	if (ref->inUse && s->fUseCount > 0) {
 		s->fUseCount--;
@@ -395,9 +378,7 @@ METHOD(sCreate)
 		ret = kIOReturnNoMemory;
 	} else if ((ret = surface->initWithGeometry(fRoot, &g)) == kIOReturnSuccess) {
 		IOLockLock(fRoot->fTableLock);
-		if (!fRoot->addID(&surface->fLink, fRoot->fSurfaceIDs, kIOSurfaceIDBuckets, &fRoot->fNextSurfaceID)) {
-			ret = kIOReturnNoResources;
-		}
+		ret = fRoot->fSurfaceIDs.assignID(&surface->fLink, &fRoot->fNextSurfaceID);
 		IOLockUnlock(fRoot->fTableLock);
 	}
 	if (ret != kIOReturnSuccess) {
@@ -894,12 +875,7 @@ METHOD(sSetPurgeable)
 IOSurfaceClientTimelineRef *
 IOSurfaceRootUserClient::findTimeline(uint32_t id) const
 {
-	for (IOSurfaceClientTimelineRef *r = fTimelines[id % kIOSurfaceClientBuckets]; r != NULL; r = r->next) {
-		if (r->id == id) {
-			return r;
-		}
-	}
-	return NULL;
+	return fTimelines.find(id);
 }
 
 void
@@ -960,7 +936,7 @@ IOSurfaceRootUserClient::holdTimeline(IOSurfaceTimeline *t, uint64_t *slot)
 		*slot = r->slot != kIOSurfaceNoSlot ? r->slot : kIOSurfaceABINoSlot;
 		return kIOReturnSuccess;
 	}
-	if (fTimelineRefCount >= fRoot->fLimitClientTimelines) {
+	if (fTimelines.count >= fRoot->fLimitClientTimelines) {
 		return kIOReturnNoResources;
 	}
 	r = IOMallocType(IOSurfaceClientTimelineRef);
@@ -973,10 +949,10 @@ IOSurfaceRootUserClient::holdTimeline(IOSurfaceTimeline *t, uint64_t *slot)
 	r->slot = kIOSurfaceNoSlot;
 	r->slotAddress = NULL;
 	r->slotNext = NULL;
-	IOSurfaceClientTimelineRef **bucket = &fTimelines[id % kIOSurfaceClientBuckets];
-	r->next = *bucket;
-	*bucket = r;
-	fTimelineRefCount++;
+	if (!fTimelines.insert(r)) {
+		IOFreeType(r, IOSurfaceClientTimelineRef);
+		return kIOReturnNoMemory;
+	}
 	assignSlot(r);
 	*slot = r->slot != kIOSurfaceNoSlot ? r->slot : kIOSurfaceABINoSlot;
 	return kIOReturnSuccess;
@@ -1003,16 +979,16 @@ METHOD(sTimelineCreate)
 		return kIOReturnNoMemory;
 	}
 	IOLockLock(fRoot->fTableLock);
-	bool added = fRoot->addID(&t->fLink, fRoot->fTimelineIDs, kIOTimelineIDBuckets, &fRoot->fNextTimelineID);
+	IOReturn ret = fRoot->fTimelineIDs.assignID(&t->fLink, &fRoot->fNextTimelineID);
 	IOLockUnlock(fRoot->fTableLock);
-	if (!added) {
+	if (ret != kIOReturnSuccess) {
 		t->release();
-		return kIOReturnNoResources;
+		return ret;
 	}
 	uint32_t id = t->getID();
 	uint64_t slot = kIOSurfaceABINoSlot;
 	IOLockLock(fRoot->fLock);
-	IOReturn ret = fOpen ? holdTimeline(t, &slot) : kIOReturnNotOpen;
+	ret = fOpen ? holdTimeline(t, &slot) : kIOReturnNotOpen;
 	IOLockUnlock(fRoot->fLock);
 	if (ret != kIOReturnSuccess) {
 		t->release();
@@ -1031,13 +1007,7 @@ METHOD(sTimelineRelease)
 	IOLockLock(fRoot->fLock);
 	IOSurfaceClientTimelineRef *r = findTimeline(id);
 	if (r != NULL && --r->refs == 0) {
-		for (IOSurfaceClientTimelineRef **p = &fTimelines[id % kIOSurfaceClientBuckets]; *p != NULL; p = &(*p)->next) {
-			if (*p == r) {
-				*p = r->next;
-				break;
-			}
-		}
-		fTimelineRefCount--;
+		fTimelines.remove(r);
 		drop = r->timeline;
 		disarmNotifies(drop, true, MACH_PORT_NULL, 0, &gone);
 		freeSlot(r);
@@ -1456,9 +1426,9 @@ METHOD(sStats)
 	st->surfaceBytes = (uint64_t)fRoot->fTotalBytes;
 	st->timelines = (uint32_t)fRoot->fTimelineCount;
 	st->waiters = fRoot->fWaiterCount;
-	st->clientTimelines = fTimelineRefCount;
+	st->clientTimelines = fTimelines.count;
 	st->clients = fRoot->fClientCount;
-	st->clientSurfaces = fSurfaceRefCount;
+	st->clientSurfaces = fSurfaces.count;
 	st->clientBytes = fChargedBytes;
 	st->limitTotal = fRoot->fLimitTotal;
 	st->limitClient = fRoot->fLimitClient;

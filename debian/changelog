@@ -1,3 +1,10 @@
+pieosurface (2) blueberry-pie-os; urgency=medium
+
+  * Grow the surface and timeline indexes as clients create and import them.
+  * Report memory allocation failures when creating surfaces and timelines.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 16 Dec 2026 07:26:00 +0000
+
 pieosurface (1) blueberry-pie-os; urgency=medium
 
   * Package the IOSurface kernel extension.

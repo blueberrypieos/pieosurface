@@ -11,10 +11,8 @@
 
 #define IOSURFACE_LOG(fmt, ...) IOLog("IOSurface: " fmt "\n", ## __VA_ARGS__)
 
-#define kIOSurfaceClientBuckets 64
-
 struct IOSurfaceClientRef {
-	IOSurfaceClientRef *next;
+	IOSurfaceClientRef *next, **prev;
 	IOSurface *surface;
 	uint32_t id;
 	uint32_t refs;
@@ -24,7 +22,7 @@ struct IOSurfaceClientRef {
 };
 
 struct IOSurfaceClientTimelineRef {
-	IOSurfaceClientTimelineRef *next;
+	IOSurfaceClientTimelineRef *next, **prev;
 	IOSurfaceTimeline *timeline;
 	uint32_t id;
 	uint32_t refs;
@@ -153,11 +151,9 @@ private:
 	IOSurfaceRoot *fRoot;
 	task_t fTask;
 	IOSurfaceRootUserClient *fNextClient;
-	IOSurfaceClientRef *fSurfaces[kIOSurfaceClientBuckets];
-	uint32_t fSurfaceRefCount;
+	IOSurfaceIndex<IOSurfaceClientRef> fSurfaces;
 	uint64_t fChargedBytes;
-	IOSurfaceClientTimelineRef *fTimelines[kIOSurfaceClientBuckets];
-	uint32_t fTimelineRefCount;
+	IOSurfaceIndex<IOSurfaceClientTimelineRef> fTimelines;
 	IOSurfaceWaiterImpl *fNotifies;
 	uint32_t fNotifyCount;
 

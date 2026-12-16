@@ -198,65 +198,22 @@ IOSurfaceRoot::getScanoutMask() const
 	return fScanoutMask;
 }
 
-bool
-IOSurfaceRoot::addID(IOSurfaceIDLink *link, IOSurfaceIDLink **table, uint32_t buckets, uint32_t *next)
-{
-	for (uint32_t tries = 0; tries < 1u << 20; tries++) {
-		uint32_t id = (*next)++;
-		if (*next == 0) {
-			*next = 1;
-		}
-		if (id == 0) {
-			continue;
-		}
-		IOSurfaceIDLink **bucket = &table[id % buckets];
-		bool used = false;
-		for (IOSurfaceIDLink *l = *bucket; l != NULL; l = l->next) {
-			if (l->id == id) {
-				used = true;
-				break;
-			}
-		}
-		if (used) {
-			continue;
-		}
-		link->id = id;
-		link->next = *bucket;
-		*bucket = link;
-		return true;
-	}
-	return false;
-}
-
-void
-IOSurfaceRoot::removeID(IOSurfaceIDLink *link, IOSurfaceIDLink **table, uint32_t buckets)
-{
-	for (IOSurfaceIDLink **p = &table[link->id % buckets]; *p != NULL; p = &(*p)->next) {
-		if (*p == link) {
-			*p = link->next;
-			link->next = NULL;
-			return;
-		}
-	}
-}
-
 OSObject *
-IOSurfaceRoot::copyID(uint32_t id, IOSurfaceIDLink **table, uint32_t buckets)
+IOSurfaceRoot::copyID(uint32_t id, const IOSurfaceIndex<IOSurfaceIDLink> &table)
 {
-	for (IOSurfaceIDLink *l = table[id % buckets]; l != NULL; l = l->next) {
-		if (l->id == id) {
-			l->object->retain();
-			return l->object;
-		}
+	IOSurfaceIDLink *link = table.find(id);
+	if (link == NULL) {
+		return NULL;
 	}
-	return NULL;
+	link->object->retain();
+	return link->object;
 }
 
 IOSurface *
 IOSurfaceRoot::copySurfaceByID(uint32_t id)
 {
 	IOLockLock(fTableLock);
-	IOSurface *s = OSDynamicCast(IOSurface, copyID(id, fSurfaceIDs, kIOSurfaceIDBuckets));
+	IOSurface *s = OSDynamicCast(IOSurface, copyID(id, fSurfaceIDs));
 	IOLockUnlock(fTableLock);
 	return s;
 }

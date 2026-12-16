@@ -29,6 +29,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <IOSurface/IOSurfaceUserClientABI.h>
+#include <IOSurface/IOSurfaceIndex.h>
 
 #define kIOSurfaceKextIdentifier "com.blueberrypieos.iokit.IOSurface"
 
@@ -42,7 +43,7 @@ struct IOSurfacePoolPiece;
 struct IOSurfaceClientTimelineRef;
 
 struct IOSurfaceIDLink {
-	IOSurfaceIDLink *next;
+	IOSurfaceIDLink *next, **prev;
 	OSObject *object;
 	uint32_t id;
 };
@@ -300,9 +301,7 @@ private:
 	    mach_vm_address_t *address);
 	static void displayMemoryUnmapped(void *memory);
 
-	bool addID(IOSurfaceIDLink *link, IOSurfaceIDLink **table, uint32_t buckets, uint32_t *next);
-	void removeID(IOSurfaceIDLink *link, IOSurfaceIDLink **table, uint32_t buckets);
-	OSObject *copyID(uint32_t id, IOSurfaceIDLink **table, uint32_t buckets);
+	OSObject *copyID(uint32_t id, const IOSurfaceIndex<IOSurfaceIDLink> &table);
 	IOSurface *copySurfaceByID(uint32_t id);
 	bool canLookUpGlobal(IOSurface *surface, uid_t uid);
 
@@ -311,8 +310,8 @@ private:
 
 	IOLock *fLock;
 	IOLock *fTableLock;
-	IOSurfaceIDLink *fSurfaceIDs[kIOSurfaceIDBuckets];
-	IOSurfaceIDLink *fTimelineIDs[kIOTimelineIDBuckets];
+	IOSurfaceIndex<IOSurfaceIDLink> fSurfaceIDs;
+	IOSurfaceIndex<IOSurfaceIDLink> fTimelineIDs;
 	uint32_t fNextSurfaceID, fNextTimelineID;
 	IOSurfaceRootUserClient *fClients;
 	uint64_t fScanoutMask;

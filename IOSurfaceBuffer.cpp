@@ -253,7 +253,7 @@ IOSurface::taggedRelease(const void *tag, const int when) const
 	root->retain();
 	IOLockLock(root->fTableLock);
 	if (getRetainCount() <= when) {
-		root->removeID(const_cast<IOSurfaceIDLink *>(&fLink), root->fSurfaceIDs, kIOSurfaceIDBuckets);
+		root->fSurfaceIDs.remove(const_cast<IOSurfaceIDLink *>(&fLink));
 	}
 	OSObject::taggedRelease(tag, when);
 	IOLockUnlock(root->fTableLock);

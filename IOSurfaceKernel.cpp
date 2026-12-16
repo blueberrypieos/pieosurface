@@ -185,7 +185,7 @@ IOSurfaceTimeline *
 IOSurfaceRoot::copyTimeline(task_t task, uint32_t timelineID)
 {
 	IOLockLock(fTableLock);
-	IOSurfaceTimeline *t = OSDynamicCast(IOSurfaceTimeline, copyID(timelineID, fTimelineIDs, kIOTimelineIDBuckets));
+	IOSurfaceTimeline *t = OSDynamicCast(IOSurfaceTimeline, copyID(timelineID, fTimelineIDs));
 	IOLockUnlock(fTableLock);
 	if (t == NULL) {
 		return NULL;
