@@ -1,3 +1,21 @@
+pieosurface (3) blueberry-pie-os; urgency=medium
+
+  * Add timeline failure. TimelineFail fails a timeline's points above its
+    value. Waits and notifications for failed points report
+    kIOReturnDeviceError.
+  * Record each connection's promises and fail those not reached when the
+    connection closes.
+  * Add TimelineGetFailedValue and the failed values page.
+  * Add TimelineWaitMultipleStatus, TimelineWaitWithFailure and
+    TimelineNotifyWithFailure. MapValues flag 0x1 maps the reached and failed
+    values pages.
+  * Keep the existing selectors and the flag 0 page below the first failed
+    point. Their waits and notifications report kIOReturnDeviceError for a
+    failed point.
+  * Break pieosurfaceframework before 3.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 15:23:00 +0000
+
 pieosurface (2) blueberry-pie-os; urgency=medium
 
   * Grow the surface and timeline indexes as clients create and import them.

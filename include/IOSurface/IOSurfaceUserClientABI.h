@@ -25,12 +25,13 @@
  * any other version with kIOReturnUnsupported.
  * Wrong argument counts or structure sizes return kIOReturnBadArgument.
  *
- * TimelineMapValues maps a read-only page with kIOSurfaceABIValueSlots
- * aligned 64-bit slots. TimelineCreate returns ID and slot index.
- * TimelineLookupPort returns ID, current value and slot index. A slot is
+ * TimelineMapValues maps read-only pages with kIOSurfaceABIValueSlots
+ * aligned 64-bit slots each. TimelineCreate returns ID and slot index.
+ * TimelineLookupPort returns ID, legacy value and slot index. A slot is
  * kIOSurfaceABINoSlot when the connection has no value page or all slots
- * are in use. Use TimelineGetValue without a usable page mapping, even
- * when a slot index was returned. References to the same timeline on one
+ * are in use. Without a usable mapping use TimelineGetValue for the legacy
+ * view or TimelineGetFailedValue for the failure-aware view, even when
+ * a slot index was returned. References to the same timeline on one
  * connection share a slot. Releasing the last reference zeros it.
  *
  * TimelineCreate and TimelineLookupPort do not require a mapped page.
@@ -45,15 +46,33 @@
  * A value may change immediately after it is read.
  *
  * Value-page mappings belong to the opening task and are not inherited
- * across fork. Each call maps the same page again. Unmap with
+ * across fork. Repeating a call maps the same pages again. Unmap with
  * mach_vm_deallocate. A mapping survives closing the connection, with
  * every slot zero, and does not prevent unloading the kext. A different
  * task receives kIOReturnNotPermitted when it tries to map the page.
  * TimelineMapValues returns kIOReturnNotOpen for a closed connection and
  * kIOReturnNoMemory when allocation, preparation or mapping lacks memory.
- * It returns kIOReturnBadArgument for nonzero flags or another mapping
+ * It returns kIOReturnBadArgument for unknown flags or another mapping
  * error. Mapping failure leaves timeline calls available. A later call
  * may retry the mapping. IOKit and Mach transport errors also propagate.
+ *
+ * With flags zero, TimelineMapValues maps one legacy page. Its slots,
+ * TimelineLookupPort and both outputs of TimelineGetValue stop at the
+ * value before the first failure, even after a later signal. A promise
+ * can therefore disappear from the legacy pending value on failure.
+ * Use TimelineWait or TimelineWaitMultiple to check individual points.
+ * They succeed for signalled points even after an earlier failure.
+ * A failed point returns kIOReturnDeviceError, including when waiting
+ * for pending points. Only an interruption returns kIOReturnAborted.
+ * TimelineNotify reports the same per-point result asynchronously.
+ * After a failure its message gives the requested point.
+ *
+ * TimelineMapValues with kIOSurfaceABIMapValuesFailed maps a separate
+ * reached value page followed by a failed value page. All three pages
+ * share the same slot indices on the connection. Each failed slot
+ * holds its timeline's failed value, and is stored before its value slot.
+ * A point above the failed value that the value slot reaches has been
+ * signalled. Ask the kernel about points at or below the failed value.
  */
 #ifndef _IOSURFACE_IOSURFACEUSERCLIENTABI_H
 #define _IOSURFACE_IOSURFACEUSERCLIENTABI_H
@@ -79,6 +98,7 @@
 #define kIOSurfaceABIMaxClientSurfaces  65536u          /* surfaces one connection holds */
 #define kIOSurfaceABIMaxClientTimelines 65536u          /* timelines one connection holds */
 #define kIOSurfaceABIMaxClientNotifies  4096u           /* notifications one connection has armed */
+#define kIOSurfaceABIMaxClientPromises  4096u           /* timelines with points one connection promised */
 #define kIOSurfaceABIValuePageSize      16384u          /* the value page */
 #define kIOSurfaceABIValueSlots         (kIOSurfaceABIValuePageSize / 8u)  /* 2048 */
 #define kIOSurfaceABINoSlot             (~0ull)         /* a timeline with no slot in the value page */
@@ -113,7 +133,7 @@ enum {
 	kIOSurfaceABITimelineSignal,    /* id, value */
 	kIOSurfaceABITimelineAddPending, /* id, value */
 	kIOSurfaceABITimelineGetValue,  /* id -> value, pending */
-	kIOSurfaceABITimelineMapValues, /* flags (0) -> address, size (the value page; see above) */
+	kIOSurfaceABITimelineMapValues, /* flags -> address, size (the value page; see above) */
 	kIOSurfaceABITimelineWait,      /* id, value, wait flags, timeout (ns, ~0: forever) */
 	kIOSurfaceABITimelineWaitMultiple, /* struct IOSurfaceABIWaitMultiple -> the index that was reached */
 	kIOSurfaceABITimelineNotify,    /* async: id, value, cookie; completes with (id, value, cookie) */
@@ -121,6 +141,12 @@ enum {
 	/* Diagnostics */
 	kIOSurfaceABIStats,             /* -> struct IOSurfaceABIStats */
 	kIOSurfaceABIDebugSegments,     /* id -> struct IOSurfaceABISegment[] (root, boot-arg iosurface_debug=1) */
+	/* Timeline failure */
+	kIOSurfaceABITimelineFail,      /* id, value */
+	kIOSurfaceABITimelineGetFailedValue, /* id -> value, pending, failed */
+	kIOSurfaceABITimelineWaitMultipleStatus, /* struct IOSurfaceABIWaitMultiple -> index, status */
+	kIOSurfaceABITimelineWaitWithFailure, /* id, value, wait flags, timeout in ns */
+	kIOSurfaceABITimelineNotifyWithFailure, /* async: id, value, cookie -> id, value, cookie */
 	kIOSurfaceABIMethodCount
 };
 
@@ -147,11 +173,49 @@ enum {
 #define kIOSurfaceABIWaitPending         0x2u   /* until the point is pending (or reached) */
 #define kIOSurfaceABIWaitForever         (~0ull)
 
+/* TimelineMapValues flags. */
+#define kIOSurfaceABIMapValuesFailed     0x1u   /* also the failed value page */
+
+/*
+ * TimelineFail marks the points above the value, up to value, as failed.
+ * It raises value and pending to at least value, and wakes their waiters.
+ * The failed value is the highest failed point; it is never above the
+ * value. Points that were signalled stay signalled: a value at or below
+ * the current value changes nothing. A timeline keeps four failed ranges.
+ * A fifth joins the two oldest, and the points between them read as
+ * failed.
+ *
+ * TimelineWaitWithFailure returns kIOReturnDeviceError for a failed point.
+ * TimelineWaitMultipleStatus returns success with two scalars. The first
+ * is the first reached index and the second is kIOReturnSuccess. If any
+ * reached point failed, with or without kIOSurfaceABIWaitAll, it returns
+ * success with the first failed index and kIOReturnDeviceError instead.
+ * The status is a zero-extended 32-bit IOReturn. Failure takes precedence
+ * over timeout. With kIOSurfaceABIWaitAll and kIOSurfaceABIWaitPending,
+ * a pending point can still fail until the whole wait completes.
+ * Both waits return kIOReturnAborted on interruption.
+ * A timeout or other call error returns no scalars.
+ *
+ * TimelineNotifyWithFailure sends the ID, reached value and cookie with
+ * completion result kIOReturnDeviceError for a failed point and
+ * kIOReturnSuccess for a signalled point. If the reached value itself
+ * failed, a success message gives the requested signalled point instead.
+ * TimelineCancelNotify applies to both kinds of notification.
+ */
+
 /*
  * TimelineAddPending promises to signal value on a timeline
  * the connection holds. It raises pending without changing the value;
  * a point at or below pending changes nothing and succeeds. Waiters for
  * pending points are woken when reached.
+ *
+ * The connection records its highest promise above the value on each
+ * timeline. Closing the connection fails each recorded promise that has
+ * not been reached. Releasing the last reference keeps the record.
+ * A connection records promises on at most kIOSurfaceABIMaxClientPromises
+ * timelines. Records whose value has been reached are dropped. At the
+ * limit, a promise on another timeline returns kIOReturnNoResources and
+ * changes nothing.
  */
 
 /*
@@ -268,7 +332,8 @@ typedef struct {
 	uint64_t created;               /* surfaces created since load */
 	uint64_t clientNotifies;        /* notifications this connection has armed (not yet sent) */
 	uint64_t clientSlots;           /* slots in use in this connection's value page */
-	uint64_t reserved[2];
+	uint64_t clientPromises;        /* timelines with this connection's recorded promises */
+	uint64_t reserved[1];
 } IOSurfaceABIStats;
 
 typedef struct {

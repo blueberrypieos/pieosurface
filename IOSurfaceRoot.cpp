@@ -68,6 +68,7 @@ IOSurfaceRoot::start(IOService *provider)
 	fLimitClientSurfaces = kIOSurfaceABIMaxClientSurfaces;
 	fLimitClientTimelines = kIOSurfaceABIMaxClientTimelines;
 	fLimitClientNotifies = kIOSurfaceABIMaxClientNotifies;
+	fLimitClientPromises = kIOSurfaceABIMaxClientPromises;
 	uint32_t debug = 0;
 	fDebug = PE_parse_boot_argn("iosurface_debug", &debug, sizeof(debug)) && debug != 0;
 	setProperty("IOSurfaceScanoutMask", fScanoutMask, 64);
@@ -76,6 +77,7 @@ IOSurfaceRoot::start(IOService *provider)
 	setProperty("IOSurfaceLimitClientSurfaces", fLimitClientSurfaces, 32);
 	setProperty("IOSurfaceLimitClientTimelines", fLimitClientTimelines, 32);
 	setProperty("IOSurfaceLimitClientNotifies", fLimitClientNotifies, 32);
+	setProperty("IOSurfaceLimitClientPromises", fLimitClientPromises, 32);
 	gIOSurfaceRoot = this;
 	registerService();
 	IOSURFACE_LOG("started: scan-out mask 0x%llx, limits %llu MB in all, %llu MB a process%s", fScanoutMask,
@@ -136,10 +138,12 @@ IOSurfaceRoot::setProperties(OSObject *properties)
 		{ "IOSurfaceLimitClientSurfaces", &IOSurfaceRoot::fLimitClientSurfaces, kIOSurfaceABIMaxClientSurfaces },
 		{ "IOSurfaceLimitClientTimelines", &IOSurfaceRoot::fLimitClientTimelines, kIOSurfaceABIMaxClientTimelines },
 		{ "IOSurfaceLimitClientNotifies", &IOSurfaceRoot::fLimitClientNotifies, kIOSurfaceABIMaxClientNotifies },
+		{ "IOSurfaceLimitClientPromises", &IOSurfaceRoot::fLimitClientPromises, kIOSurfaceABIMaxClientPromises },
 	};
-	OSNumber *count[3];
+	const int counted = sizeof(counts) / sizeof(counts[0]);
+	OSNumber *count[counted];
 	bool any = total != NULL || client != NULL || mask != NULL;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < counted; i++) {
 		count[i] = OSDynamicCast(OSNumber, dict->getObject(counts[i].key));
 		any = any || count[i] != NULL;
 	}
@@ -156,24 +160,25 @@ IOSurfaceRoot::setProperties(OSObject *properties)
 	if (client != NULL) {
 		fLimitClient = IOMin(client->unsigned64BitValue(), max_mem / 4);
 	}
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < counted; i++) {
 		if (count[i] != NULL) {
 			this->*counts[i].field = (uint32_t)IOMin(count[i]->unsigned64BitValue(), (uint64_t)counts[i].max);
 		}
 	}
 	uint64_t t = fLimitTotal, c = fLimitClient;
-	uint32_t n[3];
-	for (int i = 0; i < 3; i++) {
+	uint32_t n[counted];
+	for (int i = 0; i < counted; i++) {
 		n[i] = this->*counts[i].field;
 	}
 	IOLockUnlock(fLock);
 	setProperty("IOSurfaceLimitTotal", t, 64);
 	setProperty("IOSurfaceLimitClient", c, 64);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < counted; i++) {
 		setProperty(counts[i].key, n[i], 32);
 	}
 	IOSURFACE_LOG("limits now %llu bytes in all, %llu a process; a connection %u surfaces, %u timelines, "
 	    "%u notifications; scan-out mask 0x%llx", t, c, n[0], n[1], n[2], fScanoutMask);
+	IOSURFACE_LOG("a connection now records %u promises", n[3]);
 	return kIOReturnSuccess;
 }
 

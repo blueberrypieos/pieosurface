@@ -21,6 +21,8 @@ struct IOSurfaceClientRef {
 	bool charged;
 };
 
+struct IOSurfaceClientPromise;
+
 struct IOSurfaceClientTimelineRef {
 	IOSurfaceClientTimelineRef *next, **prev;
 	IOSurfaceTimeline *timeline;
@@ -29,6 +31,14 @@ struct IOSurfaceClientTimelineRef {
 	uint32_t slot;
 	volatile uint64_t *slotAddress;
 	IOSurfaceClientTimelineRef *slotNext;
+	IOSurfaceClientPromise *promise;
+};
+
+struct IOSurfaceClientPromise {
+	IOSurfaceClientPromise *next, **prev;
+	IOSurfaceClientTimelineRef *ref;
+	IOSurfaceTimeline *timeline;
+	uint64_t value;
 };
 
 #define kIOSurfaceNoSlot UINT32_MAX
@@ -48,7 +58,9 @@ struct IOSurfaceWaiterImpl {
 	uint64_t value;
 	uint8_t kind, state;
 	bool pendingMode;
+	bool legacy;
 	bool reached;
+	bool failed;
 	IOSurfaceTimelineCallback callback;
 	void *refcon;
 	IOSurfaceWaitContext *ctx;
@@ -84,7 +96,7 @@ private:
 	IOSurface *dropSurface(IOSurfaceClientRef *ref);
 
 	IOSurfaceClientTimelineRef *findTimeline(uint32_t id) const;
-	IOReturn holdTimeline(IOSurfaceTimeline *timeline, uint64_t *slot);
+	IOReturn holdTimeline(IOSurfaceTimeline *timeline, uint64_t *slot, bool lookup);
 
 	void assignSlot(IOSurfaceClientTimelineRef *ref);
 	void freeSlot(IOSurfaceClientTimelineRef *ref);
@@ -93,7 +105,13 @@ private:
 	IOReturn waitTimelines(IOSurfaceTimeline **timelines, const uint64_t *values, uint32_t count, uint32_t flags,
 	    uint64_t timeout, uint32_t *index);
 
-	static void sendNotification(io_user_reference_t *ref, uint32_t id, uint64_t value, uint64_t cookie);
+	static void sendNotification(io_user_reference_t *ref, uint32_t id, uint64_t value, uint64_t cookie,
+	    bool failed);
+
+	IOReturn promise(IOSurfaceClientTimelineRef *ref, uint64_t point);
+	void keptPromise(IOSurfaceClientTimelineRef *ref);
+	void dropPromise(IOSurfaceClientPromise *promise);
+	void prunePromises();
 
 	uint32_t disarmNotifies(IOSurfaceTimeline *timeline, bool all, mach_port_t wakePort, uint64_t cookie,
 	    IOSurfaceWaiterImpl **list);
@@ -139,6 +157,8 @@ private:
 	IOSURFACE_METHOD(sTimelineWaitMultiple);
 	IOSURFACE_METHOD(sTimelineNotify);
 	IOSURFACE_METHOD(sTimelineCancelNotify);
+	IOSURFACE_METHOD(sTimelineFail);
+	IOSURFACE_METHOD(sTimelineGetFailedValue);
 	IOSURFACE_METHOD(sStats);
 	IOSURFACE_METHOD(sDebugSegments);
 	IOSURFACE_METHOD(sUnsupported);
@@ -156,6 +176,8 @@ private:
 	IOSurfaceIndex<IOSurfaceClientTimelineRef> fTimelines;
 	IOSurfaceWaiterImpl *fNotifies;
 	uint32_t fNotifyCount;
+	IOSurfaceClientPromise *fPromises;
+	uint32_t fPromiseCount;
 
 	IOBufferMemoryDescriptor *fValues;
 	IOMemoryMap *fValuesMap;

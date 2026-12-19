@@ -156,7 +156,8 @@ struct IOSurfaceTimelineWaiter {
 
 /*
  * Called once the timeline reaches the waiter's point, with its current
- * value. The callback runs on a thread and may free or reuse the waiter.
+ * value. A failed point also reaches it: check isFailed(point) in the
+ * callback. The callback runs on a thread and may free or reuse the waiter.
  * The timeline remains valid until the callback returns. Call
  * IOSurfaceRoot::waitForCallbacks before unloading callback code.
  */
@@ -185,9 +186,18 @@ public:
 	/* Something will signal point: pending goes to at least point. */
 	void addPending(uint64_t point);
 
+	/* Fail the points above the value up to value, as TimelineFail in
+	 * <IOSurface/IOSurfaceUserClientABI.h> does. */
+	void fail(uint64_t value);
+	/* The highest failed point, or 0. */
+	uint64_t getFailed() const;
+	/* Whether point is failed. A failed point is never signalled. */
+	bool isFailed(uint64_t point) const;
+
 	/*
 	 * Call callback once the value reaches point. Returns true, without
 	 * arming the waiter, if it has already; false if the waiter was armed.
+	 * A failed point is reached: check isFailed(point).
 	 */
 	bool addWaiter(IOSurfaceTimelineWaiter *waiter, uint64_t point, IOSurfaceTimelineCallback callback,
 	    void *refcon);
@@ -214,7 +224,13 @@ private:
 	static bool reached(const IOSurfaceTimeline *timeline, const struct IOSurfaceWaiterImpl *w);
 	void reachWaiters();
 
+	uint64_t legacyValueLocked(bool pending = false) const;
+	uint64_t notificationValueLocked(uint64_t point, bool legacy) const;
+	void storeSlot(volatile uint64_t *slot) const;
 	void storeSlots();
+	void signalLocked(uint64_t value);
+	void failLocked(uint64_t value);
+	bool failedLocked(uint64_t point) const;
 
 	IOSurfaceRoot *fRoot;
 	IOSurfaceIDLink fLink;
@@ -222,6 +238,12 @@ private:
 	uint64_t fValue, fPending;
 	struct IOSurfaceWaiterImpl *fWaiters;
 	struct IOSurfaceClientTimelineRef *fSlotRefs;
+
+	uint64_t fFailed;
+	uint32_t fFailedRangeCount;
+	struct {
+		uint64_t low, high;
+	} fFailedRanges[4];
 };
 
 #define kIOSurfaceIDBuckets   1024
@@ -275,7 +297,8 @@ public:
 	/* On a debugging boot (iosurface_debug=1), root may lower the limits
 	 * (IOSurfaceLimitTotal, IOSurfaceLimitClient: numbers of bytes;
 	 * IOSurfaceLimitClientSurfaces, IOSurfaceLimitClientTimelines,
-	 * IOSurfaceLimitClientNotifies: what one connection may hold, at most
+	 * IOSurfaceLimitClientNotifies, IOSurfaceLimitClientPromises: what one
+	 * connection may hold, at most
 	 * kIOSurfaceABIMaxClient*) and set the scan-out mask
 	 * (IOSurfaceScanoutMask), for tests. */
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
@@ -317,6 +340,7 @@ private:
 	uint64_t fScanoutMask;
 	uint64_t fLimitTotal, fLimitClient;
 	uint32_t fLimitClientSurfaces, fLimitClientTimelines, fLimitClientNotifies;
+	uint32_t fLimitClientPromises;
 	volatile SInt64 fTotalBytes;
 	volatile SInt32 fSurfaceCount, fTimelineCount;
 	uint32_t fClientCount;

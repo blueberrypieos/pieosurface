@@ -13,6 +13,7 @@ Rules-Requires-Root: no
 Package: pieosurface
 Architecture: darwin-arm64
 Depends: base-files (>= 9), blueberry-pie-os-kernel (>= 12377.121.6+pie10), kext-tools (>= 2)
+Breaks: pieosurfaceframework (<< 3)
 Description: shared device buffers and timelines
  IOSurface.kext provides wired buffers and monotonic timelines.
  Processes and kernel extensions share them through Mach ports.

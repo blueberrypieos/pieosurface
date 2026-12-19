@@ -85,7 +85,51 @@ IOSurfaceTimeline::getPending() const
 	return v;
 }
 
+uint64_t
+IOSurfaceTimeline::getFailed() const
+{
+	IOLockLock(fRoot->fLock);
+	uint64_t v = fFailed;
+	IOLockUnlock(fRoot->fLock);
+	return v;
+}
+
+bool
+IOSurfaceTimeline::isFailed(uint64_t point) const
+{
+	IOLockLock(fRoot->fLock);
+	bool failed = failedLocked(point);
+	IOLockUnlock(fRoot->fLock);
+	return failed;
+}
+
+bool
+IOSurfaceTimeline::failedLocked(uint64_t point) const
+{
+	for (uint32_t i = 0; i < fFailedRangeCount; i++) {
+		if (point > fFailedRanges[i].low && point <= fFailedRanges[i].high) {
+			return true;
+		}
+	}
+	return false;
+}
+
 #pragma mark waiter lists (fLock held)
+
+uint64_t
+IOSurfaceTimeline::legacyValueLocked(bool pending) const
+{
+	return fFailedRangeCount != 0 ? fFailedRanges[0].low : (pending ? fPending : fValue);
+}
+
+uint64_t
+IOSurfaceTimeline::notificationValueLocked(uint64_t point, bool legacy) const
+{
+	if (fFailedRangeCount != 0 && (legacy || (fValue == fFailed && !failedLocked(point)))) {
+		return point;
+	}
+	return fValue;
+}
 
 bool
 IOSurfaceTimeline::reached(const IOSurfaceTimeline *t, const IOSurfaceWaiterImpl *w)
@@ -146,22 +190,24 @@ IOSurfaceTimeline::reachWaiters()
 	IOSurfaceRoot *root = t->fRoot;
 	for (IOSurfaceWaiterImpl **p = &t->fWaiters; *p != NULL;) {
 		IOSurfaceWaiterImpl *w = *p;
-		if (!reached(t, w)) {
+		if (!reached(t, w) || (w->reached && !t->failedLocked(w->point))) {
+			p = &w->next;
+			continue;
+		}
+		if (w->kind == kIOSurfaceWaiterSleep) {
+			if (!w->reached) {
+				w->reached = true;
+				w->ctx->reached++;
+			}
+			IOLockWakeup(root->fLock, w->ctx, false);
 			p = &w->next;
 			continue;
 		}
 		*p = w->next;
 		w->next = NULL;
-		w->value = t->fValue;
-		w->reached = true;
-		if (w->kind == kIOSurfaceWaiterSleep) {
-			w->state = kIOSurfaceWaiterIdle;
-			root->fWaiterCount--;
-			w->ctx->reached++;
-			IOLockWakeup(root->fLock, w->ctx, false);
-		} else {
-			root->queueFire(w);
-		}
+		w->value = t->notificationValueLocked(w->point, w->legacy);
+		w->failed = t->failedLocked(w->point);
+		root->queueFire(w);
 	}
 }
 
@@ -222,8 +268,9 @@ IOSurfaceRoot::fireWaiters(thread_call_param_t p0, thread_call_param_t)
 			uint32_t id = t->getID();
 			uint64_t cookie = w->cookie;
 			io_user_reference_t *ref = w->ref;
+			bool failed = w->failed;
 			IOLockUnlock(root->fLock);
-			IOSurfaceRootUserClient::sendNotification(ref, id, value, cookie);
+			IOSurfaceRootUserClient::sendNotification(ref, id, value, cookie, failed);
 			IOFreeData(ref, sizeof(OSAsyncReference64));
 			IOFreeType(w, IOSurfaceWaiterImpl);
 			t->release();
@@ -247,17 +294,24 @@ IOSurfaceRoot::waitForCallbacks()
 }
 
 void
+IOSurfaceTimeline::storeSlot(volatile uint64_t *slot) const
+{
+	__atomic_store_n(&slot[kIOSurfaceABIValueSlots], fFailed, __ATOMIC_RELEASE);
+	__atomic_store_n(slot, fValue, __ATOMIC_RELEASE);
+	__atomic_store_n(&slot[2 * kIOSurfaceABIValueSlots], legacyValueLocked(), __ATOMIC_RELEASE);
+}
+
+void
 IOSurfaceTimeline::storeSlots()
 {
 	for (IOSurfaceClientTimelineRef *r = fSlotRefs; r != NULL; r = r->slotNext) {
-		__atomic_store_n(r->slotAddress, fValue, __ATOMIC_RELEASE);
+		storeSlot(r->slotAddress);
 	}
 }
 
 void
-IOSurfaceTimeline::signal(uint64_t value)
+IOSurfaceTimeline::signalLocked(uint64_t value)
 {
-	IOLockLock(fRoot->fLock);
 	if (value > fValue) {
 		fValue = value;
 		storeSlots();
@@ -266,6 +320,46 @@ IOSurfaceTimeline::signal(uint64_t value)
 		fPending = fValue;
 	}
 	reachWaiters();
+}
+
+void
+IOSurfaceTimeline::signal(uint64_t value)
+{
+	IOLockLock(fRoot->fLock);
+	signalLocked(value);
+	IOLockUnlock(fRoot->fLock);
+}
+
+void
+IOSurfaceTimeline::failLocked(uint64_t value)
+{
+	if (value <= fValue) {
+		return;
+	}
+	uint32_t n = fFailedRangeCount;
+	if (n > 0 && fFailedRanges[n - 1].high == fValue) {
+		fFailedRanges[n - 1].high = value;
+	} else {
+		if (n == sizeof(fFailedRanges) / sizeof(fFailedRanges[0])) {
+			fFailedRanges[0].high = fFailedRanges[1].high;
+			for (uint32_t i = 1; i + 1 < n; i++) {
+				fFailedRanges[i] = fFailedRanges[i + 1];
+			}
+			n--;
+		}
+		fFailedRanges[n].low = fValue;
+		fFailedRanges[n].high = value;
+		fFailedRangeCount = n + 1;
+	}
+	fFailed = value;
+	signalLocked(value);
+}
+
+void
+IOSurfaceTimeline::fail(uint64_t value)
+{
+	IOLockLock(fRoot->fLock);
+	failLocked(value);
 	IOLockUnlock(fRoot->fLock);
 }
 
