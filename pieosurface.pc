@@ -4,5 +4,5 @@ includedir=/usr/include
 
 Name: pieosurface
 Description: IOSurface kernel and user-client interfaces
-Version: 3
+Version: 4
 Cflags: -I${includedir}

@@ -1,3 +1,20 @@
+pieosurface (4) blueberry-pie-os; urgency=medium
+
+  * TimelineFail keeps the lower points that other connections promised
+    and have not reached. It fails the points above them once they are
+    reached or failed.
+  * Closing a connection fails its promises by the same rule.
+  * A signal past deferred points fails them.
+  * Records keep each connection's lowest unreached promises.
+  * Limit deferred failures per timeline and per connection. Past a limit
+    a failure applies at once.
+  * Limit promise records per timeline.
+  * A timeline keeps 16 failed ranges.
+  * Add TimelineReserve. It adds a promise only while the pending and
+    reached values are the ones given.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 20 Dec 2026 05:05:01 +0000
+
 pieosurface (3) blueberry-pie-os; urgency=medium
 
   * Add timeline failure. TimelineFail fails a timeline's points above its

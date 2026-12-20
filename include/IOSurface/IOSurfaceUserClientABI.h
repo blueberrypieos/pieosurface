@@ -73,6 +73,42 @@
  * holds its timeline's failed value, and is stored before its value slot.
  * A point above the failed value that the value slot reaches has been
  * signalled. Ask the kernel about points at or below the failed value.
+ *
+ * TimelineFail fails the unreached points up to value. It keeps each
+ * point that another connection promised below value and has not
+ * reached. Such a point is protected. It stays protected while any other
+ * connection promises it and has not failed it, even when the caller
+ * promised it too. A failure by the connection that promised it, or the
+ * close of that connection, ends its part of the protection.
+ * The failure applies at once from the reached value up to the first
+ * protected point. The rest is deferred. It continues as each protected
+ * point is reached or failed. A signal past deferred points fails them,
+ * but not the protected ones. The caller's own points stay unreached
+ * until the failure reaches them, and a promise it adds below its own
+ * deferred failure is not protected.
+ * Closing a connection removes its records and fails unreached points
+ * up to its highest promise on each timeline. The same protection
+ * applies even to that highest point. TimelineFail still fails its
+ * exact target. Deferred failures outlive the connection.
+ * A connection's deferred failures on one timeline join into one.
+ * A timeline holds kIOSurfaceABIMaxTimelineDeferredFails deferred
+ * failures and a connection kIOSurfaceABIMaxClientDeferredFails. At
+ * either limit, or when memory runs out, the failure applies at once
+ * from the reached value up to value, as in pieosurface 3.
+ * A deferred failure keeps kIOSurfaceABIMaxFailTargets of the points
+ * that were failed exactly. A failure that needs one more applies at once
+ * in the same way. A closed connection's deferred failure joins another
+ * closed connection's only while their points fit in one.
+ * A record keeps kIOSurfaceABIMaxPromisePoints of a connection's
+ * unreached promises: the lowest ones and the highest. A failure may
+ * cover the others. A timeline holds kIOSurfaceABIMaxTimelinePromises
+ * records.
+ *
+ * TimelineReserve adds a promise as TimelineAddPending does, but only
+ * while the timeline's pending and reached values equal the given ones.
+ * The reached value includes failures, as TimelineGetFailedValue reports.
+ * Otherwise it returns kIOReturnBusy and changes nothing. It returns
+ * AddPending's errors, which also change nothing.
  */
 #ifndef _IOSURFACE_IOSURFACEUSERCLIENTABI_H
 #define _IOSURFACE_IOSURFACEUSERCLIENTABI_H
@@ -99,6 +135,11 @@
 #define kIOSurfaceABIMaxClientTimelines 65536u          /* timelines one connection holds */
 #define kIOSurfaceABIMaxClientNotifies  4096u           /* notifications one connection has armed */
 #define kIOSurfaceABIMaxClientPromises  4096u           /* timelines with points one connection promised */
+#define kIOSurfaceABIMaxTimelineDeferredFails 16u       /* deferred failures on one timeline */
+#define kIOSurfaceABIMaxClientDeferredFails   64u       /* timelines with a connection's deferred failure */
+#define kIOSurfaceABIMaxPromisePoints   8u              /* unreached promises a record keeps */
+#define kIOSurfaceABIMaxFailTargets     8u              /* failed points a deferred failure keeps */
+#define kIOSurfaceABIMaxTimelinePromises 64u            /* promise records on one timeline */
 #define kIOSurfaceABIValuePageSize      16384u          /* the value page */
 #define kIOSurfaceABIValueSlots         (kIOSurfaceABIValuePageSize / 8u)  /* 2048 */
 #define kIOSurfaceABINoSlot             (~0ull)         /* a timeline with no slot in the value page */
@@ -147,6 +188,8 @@ enum {
 	kIOSurfaceABITimelineWaitMultipleStatus, /* struct IOSurfaceABIWaitMultiple -> index, status */
 	kIOSurfaceABITimelineWaitWithFailure, /* id, value, wait flags, timeout in ns */
 	kIOSurfaceABITimelineNotifyWithFailure, /* async: id, value, cookie -> id, value, cookie */
+	/* Conditional promise */
+	kIOSurfaceABITimelineReserve,   /* id, expected pending, expected reached, value */
 	kIOSurfaceABIMethodCount
 };
 
@@ -181,8 +224,8 @@ enum {
  * It raises value and pending to at least value, and wakes their waiters.
  * The failed value is the highest failed point; it is never above the
  * value. Points that were signalled stay signalled: a value at or below
- * the current value changes nothing. A timeline keeps four failed ranges.
- * A fifth joins the two oldest, and the points between them read as
+ * the current value changes nothing. A timeline keeps 16 failed ranges.
+ * A 17th joins the two oldest, and the points between them read as
  * failed.
  *
  * TimelineWaitWithFailure returns kIOReturnDeviceError for a failed point.
@@ -205,17 +248,20 @@ enum {
 
 /*
  * TimelineAddPending promises to signal value on a timeline
- * the connection holds. It raises pending without changing the value;
- * a point at or below pending changes nothing and succeeds. Waiters for
- * pending points are woken when reached.
+ * the connection holds. It raises pending without changing the value.
+ * A point at or below the reached value changes nothing and succeeds.
+ * A point at or below pending leaves pending unchanged but may need a
+ * record. Waiters for pending points are woken when reached.
  *
  * The connection records its highest promise above the value on each
- * timeline. Closing the connection fails each recorded promise that has
- * not been reached. Releasing the last reference keeps the record.
+ * timeline. Closing the connection fails unreached promises except
+ * those protected by another connection as described above. Releasing
+ * the last reference keeps the record.
  * A connection records promises on at most kIOSurfaceABIMaxClientPromises
- * timelines. Records whose value has been reached are dropped. At the
- * limit, a promise on another timeline returns kIOReturnNoResources and
- * changes nothing.
+ * timelines. A timeline holds at most kIOSurfaceABIMaxTimelinePromises
+ * records. Records whose value has been reached are dropped. At either
+ * limit, a promise that needs a new record returns kIOReturnNoResources
+ * and changes nothing.
  */
 
 /*

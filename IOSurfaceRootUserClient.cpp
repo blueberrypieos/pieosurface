@@ -55,6 +55,7 @@ const IOExternalMethodDispatch IOSurfaceRootUserClient::sMethods[kIOSurfaceABIMe
 	[kIOSurfaceABITimelineWaitMultipleStatus] = { &sTimelineWaitMultiple, 0, V, 2, 0 },
 	[kIOSurfaceABITimelineWaitWithFailure] = { &sTimelineWait, 4, 0, 0, 0 },
 	[kIOSurfaceABITimelineNotifyWithFailure] = { &sTimelineNotify, 3, 0, 0, 0 },
+	[kIOSurfaceABITimelineReserve]  = { &sTimelineReserve, 4, 0, 0, 0 },
 };
 
 #undef V
@@ -136,10 +137,15 @@ IOSurfaceRootUserClient::dropAll()
 		}
 	}
 	fNotifyCount = 0;
+	orphanDeferred();
 	while (fPromises != NULL) {
 		IOSurfaceClientPromise *p = fPromises;
-		p->timeline->failLocked(p->value);
+		IOSurfaceTimeline *t = p->timeline;
+		uint64_t value = p->value;
+		t->retain();
 		dropPromise(p);
+		t->deferFailLocked(NULL, value);
+		t->release();
 	}
 	uint32_t timelineBucket = 0;
 	while (IOSurfaceClientTimelineRef *r = fTimelines.first(timelineBucket)) {
@@ -1166,15 +1172,51 @@ METHOD(sTimelineMapValues)
 }
 
 void
+IOSurfaceRootUserClient::orphanDeferred()
+{
+	while (fDeferred != NULL) {
+		IOSurfaceDeferredFail *d = fDeferred;
+		fDeferred = d->clientNext;
+		d->client = NULL;
+		d->clientNext = NULL;
+		d->clientPrev = NULL;
+		fDeferredCount--;
+		IOSurfaceTimeline *t = d->timeline;
+		for (IOSurfaceDeferredFail *o = t->fDeferred; o != NULL; o = o->next) {
+			if (o != d && o->client == NULL && IOSurfaceDeferredMerge(o, d, t->fValue)) {
+				IOSurfaceDeferredFail **link = &t->fDeferred;
+				while (*link != d) {
+					link = &(*link)->next;
+				}
+				*link = d->next;
+				t->fDeferredCount--;
+				IOFreeType(d, IOSurfaceDeferredFail);
+				break;
+			}
+		}
+		t->retain();
+		uint64_t old = t->fValue;
+		t->settleLocked();
+		t->finishLocked(old);
+		t->release();
+	}
+}
+
+void
 IOSurfaceRootUserClient::dropPromise(IOSurfaceClientPromise *p)
 {
 	*p->prev = p->next;
 	if (p->next != NULL) {
 		p->next->prev = p->prev;
 	}
+	*p->timelinePrev = p->timelineNext;
+	if (p->timelineNext != NULL) {
+		p->timelineNext->timelinePrev = p->timelinePrev;
+	}
 	if (p->ref != NULL) {
 		p->ref->promise = NULL;
 	}
+	p->timeline->fPromiseCount--;
 	fPromiseCount--;
 	p->timeline->release();
 	IOFreeType(p, IOSurfaceClientPromise);
@@ -1199,6 +1241,42 @@ IOSurfaceRootUserClient::prunePromises()
 	}
 }
 
+static void
+addPoint(IOSurfaceClientPromise *p, uint64_t point, uint64_t reached)
+{
+	uint32_t n = 0;
+	bool known = false;
+	for (uint32_t i = 0; i < p->pointCount; i++) {
+		known |= p->points[i] == point;
+		if (p->points[i] > reached) {
+			p->points[n++] = p->points[i];
+		}
+	}
+	p->pointCount = n;
+	if (known) {
+		return;
+	}
+	uint32_t i = n;
+	if (n == kIOSurfaceABIMaxPromisePoints) {
+		if (point < p->points[n - 2]) {
+			i = n - 2;
+		} else if (point > p->points[n - 1]) {
+			p->points[n - 1] = point;
+			return;
+		} else {
+			return;
+		}
+	} else {
+		n++;
+	}
+	while (i > 0 && p->points[i - 1] > point) {
+		p->points[i] = p->points[i - 1];
+		i--;
+	}
+	p->points[i] = point;
+	p->pointCount = n;
+}
+
 IOReturn
 IOSurfaceRootUserClient::promise(IOSurfaceClientTimelineRef *r, uint64_t point)
 {
@@ -1214,24 +1292,50 @@ IOSurfaceRootUserClient::promise(IOSurfaceClientTimelineRef *r, uint64_t point)
 				return kIOReturnNoResources;
 			}
 		}
+		if (t->fPromiseCount >= kIOSurfaceABIMaxTimelinePromises) {
+			for (IOSurfaceClientPromise *q = t->fPromises, *next; q != NULL; q = next) {
+				next = q->timelineNext;
+				if (q->value <= t->fValue) {
+					q->client->dropPromise(q);
+				}
+			}
+			if (t->fPromiseCount >= kIOSurfaceABIMaxTimelinePromises) {
+				return kIOReturnNoResources;
+			}
+		}
 		p = IOMallocType(IOSurfaceClientPromise);
 		if (p == NULL) {
 			return kIOReturnNoMemory;
 		}
 		t->retain();
 		p->timeline = t;
+		p->client = this;
 		p->ref = r;
 		p->value = point;
+		p->pointCount = 0;
 		p->next = fPromises;
 		p->prev = &fPromises;
 		if (fPromises != NULL) {
 			fPromises->prev = &p->next;
 		}
 		fPromises = p;
+		p->timelineNext = t->fPromises;
+		p->timelinePrev = &t->fPromises;
+		if (t->fPromises != NULL) {
+			t->fPromises->timelinePrev = &p->timelineNext;
+		}
+		t->fPromises = p;
+		t->fPromiseCount++;
 		fPromiseCount++;
 		r->promise = p;
 	} else if (point > p->value) {
 		p->value = point;
+	}
+	addPoint(p, point, t->fValue);
+	if (t->fDeferred != NULL) {
+		uint64_t old = t->fValue;
+		t->settleLocked();
+		t->finishLocked(old);
 	}
 	if (point > t->fPending) {
 		t->fPending = point;
@@ -1266,11 +1370,25 @@ METHOD(sTimelineFail)
 	IOLockLock(fRoot->fLock);
 	IOSurfaceClientTimelineRef *r = findTimeline((uint32_t)args->scalarInput[0]);
 	if (r != NULL) {
-		r->timeline->failLocked(args->scalarInput[1]);
+		r->timeline->deferFailLocked(this, args->scalarInput[1]);
 		keptPromise(r);
 	}
 	IOLockUnlock(fRoot->fLock);
 	return r != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+METHOD(sTimelineReserve)
+{
+	IOLockLock(fRoot->fLock);
+	IOSurfaceClientTimelineRef *r = findTimeline((uint32_t)args->scalarInput[0]);
+	IOReturn ret = kIOReturnNotFound;
+	if (r != NULL) {
+		IOSurfaceTimeline *t = r->timeline;
+		ret = t->fPending == args->scalarInput[1] && t->fValue == args->scalarInput[2] ?
+		    promise(r, args->scalarInput[3]) : kIOReturnBusy;
+	}
+	IOLockUnlock(fRoot->fLock);
+	return ret;
 }
 
 METHOD(sTimelineGetFailedValue)

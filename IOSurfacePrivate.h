@@ -36,10 +36,28 @@ struct IOSurfaceClientTimelineRef {
 
 struct IOSurfaceClientPromise {
 	IOSurfaceClientPromise *next, **prev;
+	IOSurfaceClientPromise *timelineNext, **timelinePrev;
 	IOSurfaceClientTimelineRef *ref;
 	IOSurfaceTimeline *timeline;
+	IOSurfaceRootUserClient *client;
 	uint64_t value;
+	uint32_t pointCount;
+	uint32_t scan;
+	uint64_t points[kIOSurfaceABIMaxPromisePoints];
 };
+
+struct IOSurfaceDeferredFail {
+	IOSurfaceDeferredFail *next;
+	IOSurfaceDeferredFail *clientNext, **clientPrev;
+	IOSurfaceRootUserClient *client;
+	IOSurfaceTimeline *timeline;
+	uint64_t value;
+	uint32_t targetCount;
+	uint64_t targets[kIOSurfaceABIMaxFailTargets];
+};
+
+bool IOSurfaceDeferredAdd(IOSurfaceDeferredFail *d, uint64_t floor, uint64_t value);
+bool IOSurfaceDeferredMerge(IOSurfaceDeferredFail *into, IOSurfaceDeferredFail *from, uint64_t floor);
 
 #define kIOSurfaceNoSlot UINT32_MAX
 
@@ -90,6 +108,7 @@ protected:
 
 private:
 	friend class IOSurfaceRoot;
+	friend class IOSurfaceTimeline;
 
 	IOSurfaceClientRef *findSurface(uint32_t id) const;
 	IOReturn holdSurface(IOSurface *surface, bool charged);
@@ -109,6 +128,7 @@ private:
 	    bool failed);
 
 	IOReturn promise(IOSurfaceClientTimelineRef *ref, uint64_t point);
+	void orphanDeferred();
 	void keptPromise(IOSurfaceClientTimelineRef *ref);
 	void dropPromise(IOSurfaceClientPromise *promise);
 	void prunePromises();
@@ -159,6 +179,7 @@ private:
 	IOSURFACE_METHOD(sTimelineCancelNotify);
 	IOSURFACE_METHOD(sTimelineFail);
 	IOSURFACE_METHOD(sTimelineGetFailedValue);
+	IOSURFACE_METHOD(sTimelineReserve);
 	IOSURFACE_METHOD(sStats);
 	IOSURFACE_METHOD(sDebugSegments);
 	IOSURFACE_METHOD(sUnsupported);
@@ -178,6 +199,8 @@ private:
 	uint32_t fNotifyCount;
 	IOSurfaceClientPromise *fPromises;
 	uint32_t fPromiseCount;
+	IOSurfaceDeferredFail *fDeferred;
+	uint32_t fDeferredCount;
 
 	IOBufferMemoryDescriptor *fValues;
 	IOMemoryMap *fValuesMap;

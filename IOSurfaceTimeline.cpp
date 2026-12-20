@@ -310,16 +310,27 @@ IOSurfaceTimeline::storeSlots()
 }
 
 void
-IOSurfaceTimeline::signalLocked(uint64_t value)
+IOSurfaceTimeline::finishLocked(uint64_t oldValue)
 {
-	if (value > fValue) {
-		fValue = value;
-		storeSlots();
-	}
 	if (fValue > fPending) {
 		fPending = fValue;
 	}
+	if (fValue != oldValue) {
+		storeSlots();
+	}
 	reachWaiters();
+}
+
+void
+IOSurfaceTimeline::signalLocked(uint64_t value)
+{
+	uint64_t old = fValue;
+	if (value > fValue) {
+		markJumpLocked(value);
+		fValue = value;
+		settleLocked();
+	}
+	finishLocked(old);
 }
 
 void
@@ -331,14 +342,16 @@ IOSurfaceTimeline::signal(uint64_t value)
 }
 
 void
-IOSurfaceTimeline::failLocked(uint64_t value)
+IOSurfaceTimeline::appendFailedLocked(uint64_t low, uint64_t high)
 {
-	if (value <= fValue) {
+	if (high <= low) {
 		return;
 	}
 	uint32_t n = fFailedRangeCount;
-	if (n > 0 && fFailedRanges[n - 1].high == fValue) {
-		fFailedRanges[n - 1].high = value;
+	if (n > 0 && fFailedRanges[n - 1].high >= low) {
+		if (high > fFailedRanges[n - 1].high) {
+			fFailedRanges[n - 1].high = high;
+		}
 	} else {
 		if (n == sizeof(fFailedRanges) / sizeof(fFailedRanges[0])) {
 			fFailedRanges[0].high = fFailedRanges[1].high;
@@ -347,12 +360,271 @@ IOSurfaceTimeline::failLocked(uint64_t value)
 			}
 			n--;
 		}
-		fFailedRanges[n].low = fValue;
-		fFailedRanges[n].high = value;
+		fFailedRanges[n].low = low;
+		fFailedRanges[n].high = high;
 		fFailedRangeCount = n + 1;
 	}
-	fFailed = value;
-	signalLocked(value);
+	if (high > fFailed) {
+		fFailed = high;
+	}
+}
+
+void
+IOSurfaceTimeline::failLocked(uint64_t value)
+{
+	if (value <= fValue) {
+		return;
+	}
+	uint64_t old = fValue;
+	appendFailedLocked(fValue, value);
+	fValue = value;
+	settleLocked();
+	finishLocked(old);
+}
+
+bool
+IOSurfaceTimeline::coveredLocked(const IOSurfaceRootUserClient *client, uint64_t point) const
+{
+	for (const IOSurfaceDeferredFail *d = fDeferred; d != NULL; d = d->next) {
+		if (d->client == client && point <= d->value) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+IOSurfaceTimeline::startScanLocked()
+{
+	for (IOSurfaceClientPromise *p = fPromises; p != NULL; p = p->timelineNext) {
+		uint32_t i = 0;
+		while (i < p->pointCount && p->points[i] <= fValue) {
+			i++;
+		}
+		p->scan = i;
+	}
+}
+
+bool
+IOSurfaceTimeline::scanNextLocked(uint64_t *point, bool *kept)
+{
+	bool found = false;
+	uint64_t next = 0;
+	for (const IOSurfaceClientPromise *p = fPromises; p != NULL; p = p->timelineNext) {
+		if (p->scan < p->pointCount && (!found || p->points[p->scan] < next)) {
+			next = p->points[p->scan];
+			found = true;
+		}
+	}
+	if (!found) {
+		return false;
+	}
+	bool live = false;
+	for (IOSurfaceClientPromise *p = fPromises; p != NULL; p = p->timelineNext) {
+		if (p->scan < p->pointCount && p->points[p->scan] == next) {
+			p->scan++;
+			live = live || !coveredLocked(p->client, next);
+		}
+	}
+	for (const IOSurfaceDeferredFail *d = fDeferred; d != NULL && live; d = d->next) {
+		for (uint32_t i = 0; i < d->targetCount && live; i++) {
+			live = d->targets[i] != next;
+		}
+	}
+	*point = next;
+	*kept = live;
+	return true;
+}
+
+uint64_t
+IOSurfaceTimeline::deferredLimitLocked() const
+{
+	uint64_t limit = 0;
+	for (const IOSurfaceDeferredFail *d = fDeferred; d != NULL; d = d->next) {
+		if (d->value > limit) {
+			limit = d->value;
+		}
+	}
+	return limit;
+}
+
+void
+IOSurfaceTimeline::markJumpLocked(uint64_t value)
+{
+	uint64_t limit = deferredLimitLocked();
+	if (value < limit) {
+		limit = value;
+	}
+	if (limit <= fValue) {
+		return;
+	}
+	uint64_t cur = fValue, point;
+	bool kept;
+	startScanLocked();
+	while (scanNextLocked(&point, &kept) && point <= limit) {
+		if (kept) {
+			appendFailedLocked(cur, point - 1);
+			cur = point;
+		}
+	}
+	appendFailedLocked(cur, limit);
+}
+
+void
+IOSurfaceTimeline::settleLocked()
+{
+	uint64_t high = deferredLimitLocked();
+	if (high > fValue) {
+		uint64_t point;
+		bool kept;
+		startScanLocked();
+		while (scanNextLocked(&point, &kept) && point <= high) {
+			if (kept) {
+				high = point - 1;
+				break;
+			}
+		}
+		if (high > fValue) {
+			appendFailedLocked(fValue, high);
+			fValue = high;
+		}
+	}
+	for (IOSurfaceDeferredFail **link = &fDeferred; *link != NULL;) {
+		IOSurfaceDeferredFail *d = *link;
+		IOSurfaceDeferredAdd(d, fValue, 0);
+		if (d->value > fValue) {
+			link = &d->next;
+			continue;
+		}
+		*link = d->next;
+		fDeferredCount--;
+		if (d->client != NULL) {
+			*d->clientPrev = d->clientNext;
+			if (d->clientNext != NULL) {
+				d->clientNext->clientPrev = d->clientPrev;
+			}
+			d->client->fDeferredCount--;
+		}
+		IOFreeType(d, IOSurfaceDeferredFail);
+	}
+}
+
+static bool
+hasPoint(const uint64_t *points, uint32_t count, uint64_t point)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		if (points[i] == point) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IOSurfaceDeferredAdd(IOSurfaceDeferredFail *d, uint64_t floor, uint64_t value)
+{
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < d->targetCount; i++) {
+		if (d->targets[i] > floor) {
+			d->targets[n++] = d->targets[i];
+		}
+	}
+	d->targetCount = n;
+	if (value <= floor || hasPoint(d->targets, n, value)) {
+		return true;
+	}
+	if (n == kIOSurfaceABIMaxFailTargets) {
+		return false;
+	}
+	d->targets[d->targetCount++] = value;
+	return true;
+}
+
+bool
+IOSurfaceDeferredMerge(IOSurfaceDeferredFail *into, IOSurfaceDeferredFail *from, uint64_t floor)
+{
+	IOSurfaceDeferredAdd(into, floor, 0);
+	IOSurfaceDeferredAdd(from, floor, 0);
+	uint32_t n = into->targetCount;
+	for (uint32_t i = 0; i < from->targetCount; i++) {
+		n += !hasPoint(into->targets, into->targetCount, from->targets[i]);
+	}
+	if (n > kIOSurfaceABIMaxFailTargets) {
+		return false;
+	}
+	for (uint32_t i = 0; i < from->targetCount; i++) {
+		IOSurfaceDeferredAdd(into, floor, from->targets[i]);
+	}
+	if (from->value > into->value) {
+		into->value = from->value;
+	}
+	return true;
+}
+
+void
+IOSurfaceTimeline::deferFailLocked(IOSurfaceRootUserClient *client, uint64_t value)
+{
+	if (value <= fValue) {
+		return;
+	}
+	uint64_t target = value;
+	if (client == NULL) {
+		for (const IOSurfaceClientPromise *p = fPromises; p != NULL; p = p->timelineNext) {
+			if (hasPoint(p->points, p->pointCount, value) && !coveredLocked(p->client, value)) {
+				target = 0;
+				value--;
+				break;
+			}
+		}
+		if (value == fValue) {
+			return;
+		}
+	}
+	IOSurfaceDeferredFail *d;
+	bool full = false;
+	for (d = fDeferred; d != NULL; d = d->next) {
+		if (d->client == client) {
+			if (IOSurfaceDeferredAdd(d, fValue, target)) {
+				break;
+			}
+			full = true;
+		}
+	}
+	if (d == NULL && (!full || client == NULL) && fDeferredCount < kIOSurfaceABIMaxTimelineDeferredFails &&
+	    (client == NULL || client->fDeferredCount < kIOSurfaceABIMaxClientDeferredFails)) {
+		d = IOMallocType(IOSurfaceDeferredFail);
+		if (d != NULL) {
+			d->client = client;
+			d->timeline = this;
+			d->value = 0;
+			d->targetCount = target != 0 ? 1 : 0;
+			d->targets[0] = target;
+			d->next = fDeferred;
+			fDeferred = d;
+			fDeferredCount++;
+			d->clientNext = NULL;
+			d->clientPrev = NULL;
+			if (client != NULL) {
+				d->clientNext = client->fDeferred;
+				d->clientPrev = &client->fDeferred;
+				if (client->fDeferred != NULL) {
+					client->fDeferred->clientPrev = &d->clientNext;
+				}
+				client->fDeferred = d;
+				client->fDeferredCount++;
+			}
+		}
+	}
+	if (d == NULL) {
+		failLocked(value);
+		return;
+	}
+	if (value > d->value) {
+		d->value = value;
+	}
+	uint64_t old = fValue;
+	settleLocked();
+	finishLocked(old);
 }
 
 void

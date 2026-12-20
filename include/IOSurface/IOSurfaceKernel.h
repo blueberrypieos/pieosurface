@@ -181,13 +181,15 @@ public:
 	uint64_t getPending() const;
 
 	/* Raise value and pending to at least value. Value-page slots reflect
-	 * it before waiters are notified. */
+	 * it before waiters are notified. Points that a deferred TimelineFail
+	 * covers fail. */
 	void signal(uint64_t value);
 	/* Something will signal point: pending goes to at least point. */
 	void addPending(uint64_t point);
 
-	/* Fail the points above the value up to value, as TimelineFail in
-	 * <IOSurface/IOSurfaceUserClientABI.h> does. */
+	/* Fail the points above the value up to value at once. Promises
+	 * of connections are not protected, unlike TimelineFail in
+	 * <IOSurface/IOSurfaceUserClientABI.h>. */
 	void fail(uint64_t value);
 	/* The highest failed point, or 0. */
 	uint64_t getFailed() const;
@@ -231,6 +233,15 @@ private:
 	void signalLocked(uint64_t value);
 	void failLocked(uint64_t value);
 	bool failedLocked(uint64_t point) const;
+	void appendFailedLocked(uint64_t low, uint64_t high);
+	bool coveredLocked(const class IOSurfaceRootUserClient *client, uint64_t point) const;
+	void startScanLocked();
+	bool scanNextLocked(uint64_t *point, bool *kept);
+	uint64_t deferredLimitLocked() const;
+	void markJumpLocked(uint64_t value);
+	void settleLocked();
+	void deferFailLocked(class IOSurfaceRootUserClient *client, uint64_t value);
+	void finishLocked(uint64_t oldValue);
 
 	IOSurfaceRoot *fRoot;
 	IOSurfaceIDLink fLink;
@@ -243,7 +254,12 @@ private:
 	uint32_t fFailedRangeCount;
 	struct {
 		uint64_t low, high;
-	} fFailedRanges[4];
+	} fFailedRanges[16];
+
+	struct IOSurfaceClientPromise *fPromises;
+	uint32_t fPromiseCount;
+	struct IOSurfaceDeferredFail *fDeferred;
+	uint32_t fDeferredCount;
 };
 
 #define kIOSurfaceIDBuckets   1024
